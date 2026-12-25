@@ -7,7 +7,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { CodexInstructionSnapshot } from "./codex/instruction-snapshot.js";
 
 import type {
@@ -9981,31 +9981,70 @@ describe("Codex app-server provider", () => {
     expect(session.getPendingPermissions()).toEqual([]);
   });
 
-  test("emits imageView paths with spaces as valid assistant markdown images", async () => {
+  test("keeps the original imageView bytes when a producer reuses a path", async () => {
     const session = createSession();
     const events: AgentStreamEvent[] = [];
     session.subscribe((event) => events.push(event));
-
-    await asInternals(session).handleNotification("item/completed", {
-      item: {
-        id: "image-view-1",
-        type: "imageView",
-        path: "/tmp/paseo image.png",
-      },
-    });
-
-    expect(events).toEqual([
-      {
-        type: "timeline",
-        provider: "codex",
-        turnId: "test-turn",
+    const dir = await mkdtemp(path.join(tmpdir(), "image-view-"));
+    const source = path.join(dir, "current preview.png");
+    const first = Buffer.from(ONE_BY_ONE_PNG_BASE64, "base64");
+    const second = Buffer.from("R0lGODlhAQABAAAAACwAAAAAAQABAAA=", "base64");
+    const emit = async (id: string, bytes: Buffer) => {
+      writeFileSync(source, bytes);
+      await asInternals(session).handleNotification("item/completed", {
+        item: { id, type: "imageView", path: source },
+      });
+      const event = events.at(-1);
+      if (event?.type !== "timeline" || event.item.type !== "assistant_message") {
+        throw new Error("Expected a rendered image");
+      }
+      expect(event.item.messageId).toBe("tool-image:" + id + ":0");
+      return markdownImageSource(event.item.text);
+    };
+    try {
+      const a = await emit("first", first);
+      const b = await emit("second", second);
+      const duplicate = await emit("again", first);
+      rmSync(source);
+      expect(a).toMatch(/[0-9a-f]{64}\.png$/);
+      expect(b).toMatch(/[0-9a-f]{64}\.gif$/);
+      expect(duplicate).toEqual(a);
+      expect(readFileSync(a)).toEqual(first);
+      expect(readFileSync(b)).toEqual(second);
+      writeFileSync(source, "not an image");
+      await asInternals(session).handleNotification("item/completed", {
+        item: { id: "unsupported", type: "imageView", path: source },
+      });
+      expect(events.at(-1)).toMatchObject({
         item: {
-          type: "assistant_message",
-          messageId: "tool-image:image-view-1:0",
-          text: "\n\n![Image](file:///tmp/paseo%20image.png)\n\n",
+          messageId: "tool-image:unsupported:0",
+          text: expect.stringContaining("unavailable"),
         },
-      },
-    ]);
+      });
+      rmSync(source);
+      await asInternals(session).handleNotification("item/completed", {
+        item: { id: "missing", type: "imageView", path: source },
+      });
+      expect(events.at(-1)).toMatchObject({
+        item: { messageId: "tool-image:missing:0", text: expect.stringContaining("unavailable") },
+      });
+    } finally {
+      rmSync(dir, { force: true, recursive: true });
+    }
+  });
+
+  test("keeps historical imageView paths without capturing current bytes", async () => {
+    const source = path.join(tmpdir(), "paseo image.png");
+    const item = await threadItemToTimeline({
+      id: "image-view-1",
+      type: "imageView",
+      path: source,
+    });
+    expect(item).toEqual({
+      type: "assistant_message",
+      messageId: "tool-image:image-view-1:0",
+      text: "\n\n![Image](" + pathToFileURL(source).href + ")\n\n",
+    });
   });
 
   test.each([

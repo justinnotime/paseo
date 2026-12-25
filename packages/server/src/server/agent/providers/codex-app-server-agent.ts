@@ -132,8 +132,10 @@ import {
   readCodexThreadHistory,
 } from "./codex/thread-history.js";
 import {
+  createProviderImageMessageId,
   materializeProviderImage,
   renderProviderImageOutputAsAssistantMarkdown,
+  snapshotImageView,
   type ProviderImageOutput,
 } from "./provider-image-output.js";
 import { normalizeProviderReplayTimestamp } from "../provider-history-timestamps.js";
@@ -2290,13 +2292,27 @@ function codexImageOutputFromResult(result: unknown): ProviderImageOutput | null
 async function mapCodexThreadImageItem(
   normalizedType: string,
   normalizedItem: Record<string, unknown>,
+  options?: { captureImageView?: boolean; cwd?: string | null },
 ): Promise<AgentTimelineItem | null> {
   const itemId = firstStringField(normalizedItem, ["id"]);
   if (normalizedType === "imageView") {
+    let source = firstStringField(normalizedItem, ["path"]);
+    if (options?.captureImageView && source) {
+      try {
+        if (!path.isAbsolute(source) && !options.cwd) throw new Error("Missing image directory");
+        const snapshot = await snapshotImageView(path.resolve(options.cwd ?? "", source));
+        source = snapshot.path;
+      } catch {
+        // A mutable path could later point at an unrelated image.
+        return {
+          type: "assistant_message",
+          messageId: createProviderImageMessageId(itemId),
+          text: "Image preview unavailable. The file could not be saved.",
+        };
+      }
+    }
     return await renderProviderImageOutputAsAssistantMarkdown(
-      {
-        path: firstStringField(normalizedItem, ["path"]),
-      },
+      { path: source },
       { toolCallId: itemId, imageIndex: 0 },
     );
   }
@@ -2339,6 +2355,7 @@ export async function threadItemToTimeline(
   options?: {
     includeUserMessage?: boolean;
     cwd?: string | null;
+    captureImageView?: boolean;
     /** Codex has not finished the item. Only items without their own status read it. */
     inFlight?: boolean;
   },
@@ -2356,7 +2373,7 @@ export async function threadItemToTimeline(
       : itemRecord;
 
   if (normalizedType === "imageView" || normalizedType === "imageGeneration") {
-    return await mapCodexThreadImageItem(normalizedType, normalizedItem);
+    return await mapCodexThreadImageItem(normalizedType, normalizedItem, options);
   }
   if (normalizedType && CODEX_TOOL_THREAD_ITEM_TYPES.has(normalizedType)) {
     return mapCodexToolCallFromThreadItem(normalizedItem, { cwd });
@@ -8288,6 +8305,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     const timelineItem = await threadItemToTimeline(parsed.item, {
       includeUserMessage: false,
       cwd: this.config.cwd ?? null,
+      captureImageView: true,
     });
     if (!timelineItem) {
       return;

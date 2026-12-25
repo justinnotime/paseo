@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
 import path from "node:path";
@@ -102,6 +103,56 @@ export async function materializeProviderImage(image: {
   const hash = createHash("sha256");
   for await (const bytes of decodeImage(data)) hash.update(bytes);
   const filename = `${hash.digest("hex")}.${getImageExtension(mimeType)}`;
+  return storeImage(filename, data);
+}
+
+// Only the live notification owns the current file. The timeline persists its
+// attachment URI. Importing an old tool call must never snapshot today's bytes.
+export async function snapshotImageView(source: string): Promise<MaterializedProviderImage> {
+  const file = await fs.open(
+    source,
+    constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
+  );
+  try {
+    const before = await file.stat();
+    if (!before.isFile() || !before.size || before.size > MAX_PROVIDER_IMAGE_BYTES) {
+      throw new Error("Invalid image file");
+    }
+    const bytes = Buffer.allocUnsafe(before.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) throw new Error("Incomplete image file");
+      offset += bytesRead;
+    }
+    const after = await file.stat();
+    if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) {
+      throw new Error("Image changed while reading");
+    }
+    const extension = imageViewExtension(bytes);
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    return storeImage(digest + "." + extension, bytes);
+  } finally {
+    await file.close();
+  }
+}
+
+function imageViewExtension(bytes: Buffer): string {
+  if (bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) return "png";
+  if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return "jpg";
+  const header = bytes.toString("latin1", 0, 12);
+  if (header.startsWith("GIF87a") || header.startsWith("GIF89a")) return "gif";
+  if (header.startsWith("RIFF") && header.endsWith("WEBP")) return "webp";
+  if (header.startsWith("BM")) return "bmp";
+  if (header.startsWith("II*\0") || header.startsWith("MM\0*")) return "tiff";
+  if (header.slice(4) === "ftypavif") return "avif";
+  throw new Error("Unsupported image file");
+}
+
+async function storeImage(
+  filename: string,
+  data: string | Buffer,
+): Promise<MaterializedProviderImage> {
   const directory = getMaterializedImageAttachmentDir();
   const dir = await directory;
   try {
@@ -118,7 +169,7 @@ export async function materializeProviderImage(image: {
 function materializeInDirectory(
   dir: string,
   filename: string,
-  data: string,
+  data: string | Buffer,
 ): Promise<MaterializedProviderImage> {
   const filePath = path.join(dir, filename);
   const pending = pendingWrites.get(filePath);
@@ -134,7 +185,7 @@ function materializeInDirectory(
 async function publishImage(
   dir: string,
   filePath: string,
-  data: string,
+  data: string | Buffer,
 ): Promise<MaterializedProviderImage> {
   const [directory, existing] = await Promise.allSettled([fs.lstat(dir), fs.stat(filePath)]);
   if (directory.status === "rejected") throw directory.reason;
@@ -157,8 +208,12 @@ async function publishImage(
     try {
       // Restore owner permissions if the umask masked them at open.
       await file.chmod(MATERIALIZED_IMAGE_FILE_MODE);
-      // Decode again only for new content, retaining one chunk at a time.
-      for await (const bytes of decodeImage(data)) await file.writeFile(bytes);
+      if (typeof data === "string") {
+        // Decode again only for new content, retaining one chunk at a time.
+        for await (const bytes of decodeImage(data)) await file.writeFile(bytes);
+      } else {
+        await file.writeFile(data);
+      }
     } finally {
       await file.close();
     }
